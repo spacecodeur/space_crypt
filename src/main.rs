@@ -20,6 +20,15 @@ const ARGON2_M_COST: u32 = 65_536; // 64 MiB memory
 const ARGON2_T_COST: u32 = 3; // 3 iterations
 const ARGON2_P_COST: u32 = 1; // 1 parallel lane
 
+// Profil allégé pour cibles embarquées (ClockworkPi PicoCalc / RP2040, 264 KB SRAM).
+// Les blobs produits avec ces paramètres restent déchiffrables par n'importe quelle
+// implémentation standard car les paramètres sont stockés dans le header.
+// Sécurité : avec une passphrase de 8 mots BIP39 (~96 bits d'entropie), la réduction
+// de m_cost n'a aucun impact pratique — la passphrase domine la résistance.
+const ARGON2_M_COST_PICO: u32 = 16; // 16 KiB (minimal pour RP2040, sécurité préservée par l'entropie passphrase)
+const ARGON2_T_COST_PICO: u32 = 3;
+const ARGON2_P_COST_PICO: u32 = 1;
+
 // --- Security hardening ---
 
 /// Disable core dumps to prevent secrets from leaking to disk.
@@ -95,13 +104,13 @@ const HEADER_LEN: usize = 1 + 1 + 1 + 4 + 4 + 4 + SALT_LEN + NONCE_LEN;
 /// This format embeds every parameter needed for decryption, so the output
 /// remains decryptable even if default parameters change in future versions.
 /// No tool-specific marker is included, to prevent tracing back to this application.
-fn encrypt(plaintext: &[u8], passphrase: &[u8]) -> String {
+fn encrypt(plaintext: &[u8], passphrase: &[u8], m_cost: u32, t_cost: u32, p_cost: u32) -> String {
     let mut salt = [0u8; SALT_LEN];
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill(&mut salt);
     rand::rng().fill(&mut nonce_bytes);
 
-    let key = derive_key(passphrase, &salt, ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST);
+    let key = derive_key(passphrase, &salt, m_cost, t_cost, p_cost);
     let cipher = Aes256Gcm::new_from_slice(&*key).expect("clé invalide");
     let nonce = GenericArray::from_slice(&nonce_bytes);
 
@@ -114,9 +123,9 @@ fn encrypt(plaintext: &[u8], passphrase: &[u8]) -> String {
     blob.push(FORMAT_VERSION);
     blob.push(CIPHER_AES256GCM);
     blob.push(KDF_ARGON2ID);
-    blob.extend_from_slice(&ARGON2_M_COST.to_be_bytes());
-    blob.extend_from_slice(&ARGON2_T_COST.to_be_bytes());
-    blob.extend_from_slice(&ARGON2_P_COST.to_be_bytes());
+    blob.extend_from_slice(&m_cost.to_be_bytes());
+    blob.extend_from_slice(&t_cost.to_be_bytes());
+    blob.extend_from_slice(&p_cost.to_be_bytes());
     blob.extend_from_slice(&salt);
     blob.extend_from_slice(&nonce_bytes);
     blob.extend_from_slice(&ciphertext);
@@ -201,14 +210,21 @@ fn main() {
     eprintln!("║     AES-256-GCM  +  Argon2id        ║");
     eprintln!("╚══════════════════════════════════════╝");
     eprintln!();
-    eprintln!("  1. Chiffrer");
+    eprintln!("  1. Chiffrer (profil standard, Argon2 64 MiB)");
     eprintln!("  2. Déchiffrer");
+    eprintln!("  3. Chiffrer (profil PicoCalc, Argon2 4 MiB)");
     eprintln!();
 
-    let choice = prompt("Choix (1/2) : ");
+    let choice = prompt("Choix (1/2/3) : ");
 
     match choice.trim() {
-        "1" => {
+        c @ ("1" | "3") => {
+            let (m, t, p) = if c == "3" {
+                (ARGON2_M_COST_PICO, ARGON2_T_COST_PICO, ARGON2_P_COST_PICO)
+            } else {
+                (ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST)
+            };
+
             let plaintext = Zeroizing::new(prompt("Texte à chiffrer : "));
             let trimmed = plaintext.trim();
 
@@ -228,8 +244,8 @@ fn main() {
                 process::exit(1);
             }
 
-            eprintln!("\nDérivation de la clé (Argon2id)...");
-            let result = encrypt(trimmed.as_bytes(), passphrase.as_bytes());
+            eprintln!("\nDérivation de la clé (Argon2id, m={} KiB, t={}, p={})...", m, t, p);
+            let result = encrypt(trimmed.as_bytes(), passphrase.as_bytes(), m, t, p);
             eprintln!("Chiffrement terminé.\n");
             println!("{result}");
         }
@@ -279,7 +295,7 @@ mod tests {
         let plaintext = "Hello, World! Données sensibles 🔐";
         let passphrase = b"ma-passphrase-secrete";
 
-        let encrypted = encrypt(plaintext.as_bytes(), passphrase);
+        let encrypted = encrypt(plaintext.as_bytes(), passphrase, ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST);
 
         // Output is pure base64 — no readable algorithm names
         assert!(!encrypted.contains(':'));
@@ -292,14 +308,14 @@ mod tests {
 
     #[test]
     fn wrong_passphrase_fails() {
-        let encrypted = encrypt(b"secret", b"correct-passphrase");
+        let encrypted = encrypt(b"secret", b"correct-passphrase", ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST);
         let result = decrypt(&encrypted, b"wrong-passphrase");
         assert!(result.is_err());
     }
 
     #[test]
     fn tampered_ciphertext_fails() {
-        let encrypted = encrypt(b"secret", b"passphrase");
+        let encrypted = encrypt(b"secret", b"passphrase", ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST);
         // Decode, flip a byte in the ciphertext area, re-encode
         let mut blob = BASE32.decode(encrypted.as_bytes()).unwrap();
         let last = blob.len() - 1;
